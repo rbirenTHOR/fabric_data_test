@@ -18,7 +18,7 @@ Usage:
 
     # Access cached data
     inventory = cache['inventory']          # Full inventory with joins
-    products = cache['products']            # dim_product_model
+    products = cache['products']            # dim_product (unified: rv_type, manufacturer, model, floorplan)
     dealers = cache['dealers']              # dim_dealership
     sales = cache['sales']                  # fact_inventory_sales with joins
     aggregations = cache['aggregations']    # Pre-computed aggregations
@@ -45,8 +45,7 @@ LAKEHOUSE_ID = '06dc42ac-4151-4bb9-94fb-1a03edf49600'
 CACHE_TABLES = {
     'fact_inventory_current': 'inventory_raw',
     'fact_inventory_sales': 'sales_raw',
-    'dim_product_model': 'products',
-    'dim_product': 'floorplans',
+    'dim_product': 'products',  # Unified product table (rv_type, manufacturer, model, floorplan)
     'dim_dealership': 'dealers',
     'dim_date': 'dates',
 }
@@ -72,6 +71,7 @@ def get_storage_options() -> dict:
     return {
         "bearer_token": get_token(),
         "use_fabric_endpoint": "true",
+        "allow_invalid_certificates": "true",  # Bypass Zscaler SSL interception
     }
 
 
@@ -106,8 +106,7 @@ def build_cache(verbose: bool = True) -> Dict[str, Any]:
     Returns dict with:
         - inventory: Full inventory with product/dealer joins (187K rows)
         - sales: Sales data with product/dealer joins (562K rows)
-        - products: Product model dimension (29K rows)
-        - floorplans: Product/floorplan dimension (154K rows)
+        - products: Unified product dimension (161K rows) - rv_type, manufacturer, model, floorplan
         - dealers: Dealer dimension (12K rows)
         - dates: Date dimension (9K rows)
         - aggregations: Pre-computed aggregations for charts
@@ -130,15 +129,10 @@ def build_cache(verbose: bool = True) -> Dict[str, Any]:
     # -------------------------------------------------------------------------
     log("Loading dimension tables...")
 
-    log("  - dim_product_model...")
-    cache['products'] = read_table('dim_product_model')
+    log("  - dim_product (unified product table)...")
+    cache['products'] = read_table('dim_product')
     if cache['products'] is not None:
-        log(f"    Loaded {len(cache['products']):,} product models")
-
-    log("  - dim_product (floorplans)...")
-    cache['floorplans'] = read_table('dim_product')
-    if cache['floorplans'] is not None:
-        log(f"    Loaded {len(cache['floorplans']):,} floorplans")
+        log(f"    Loaded {len(cache['products']):,} products")
 
     log("  - dim_dealership...")
     cache['dealers'] = read_table('dim_dealership')
@@ -171,23 +165,14 @@ def build_cache(verbose: bool = True) -> Dict[str, Any]:
     log("Joining inventory with dimensions...")
 
     if inventory_raw is not None and cache['products'] is not None:
-        # Join product model info (rv_type, manufacturer, model)
+        # Join product info (rv_type, manufacturer, model, floorplan - all from unified dim_product)
         inventory = inventory_raw.merge(
-            cache['products'][['dim_product_model_skey', 'rv_type', 'manufacturer', 'model',
-                               'parent_company', 'company', 'model_year']],
-            on='dim_product_model_skey',
+            cache['products'][['dim_product_skey', 'rv_type', 'manufacturer', 'model', 'floorplan',
+                               'parent_company', 'operating_company', 'brand', 'model_year']],
+            on='dim_product_skey',
             how='left'
         )
-        log(f"  - Joined product models")
-
-        # Join floorplan info
-        if cache['floorplans'] is not None:
-            inventory = inventory.merge(
-                cache['floorplans'][['dim_product_skey', 'floorplan']],
-                on='dim_product_skey',
-                how='left'
-            )
-            log(f"  - Joined floorplans")
+        log(f"  - Joined products (rv_type, manufacturer, model, floorplan)")
 
         # Join dealer info
         if cache['dealers'] is not None:
@@ -208,23 +193,14 @@ def build_cache(verbose: bool = True) -> Dict[str, Any]:
     log("Joining sales with dimensions...")
 
     if sales_raw is not None and cache['products'] is not None:
-        # Join product model info
+        # Join product info (rv_type, manufacturer, model, floorplan - all from unified dim_product)
         sales = sales_raw.merge(
-            cache['products'][['dim_product_model_skey', 'rv_type', 'manufacturer', 'model',
-                               'parent_company', 'company', 'model_year']],
-            on='dim_product_model_skey',
+            cache['products'][['dim_product_skey', 'rv_type', 'manufacturer', 'model', 'floorplan',
+                               'parent_company', 'operating_company', 'brand', 'model_year']],
+            on='dim_product_skey',
             how='left'
         )
-        log(f"  - Joined product models")
-
-        # Join floorplan info
-        if cache['floorplans'] is not None:
-            sales = sales.merge(
-                cache['floorplans'][['dim_product_skey', 'floorplan']],
-                on='dim_product_skey',
-                how='left'
-            )
-            log(f"  - Joined floorplans")
+        log(f"  - Joined products (rv_type, manufacturer, model, floorplan)")
 
         # Join dealer info
         if cache['dealers'] is not None:
@@ -478,9 +454,9 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == 'test':
         # Quick test without full build
         print("\nTesting connection...")
-        df = read_table('dim_product_model')
+        df = read_table('dim_product')
         if df is not None:
-            print(f"Success! Read {len(df):,} product models")
+            print(f"Success! Read {len(df):,} products")
             print(f"Columns: {list(df.columns)}")
         else:
             print("Failed to read table")

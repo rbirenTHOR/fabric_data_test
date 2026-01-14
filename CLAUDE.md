@@ -3,9 +3,12 @@
 ## Quick Start
 
 ```bash
+# Prerequisites: Azure login required for Delta Lake mode
+az login
+
 # Terminal 1: FastAPI backend - Choose one:
 
-# Option A: Delta Lake (FAST - ~50 seconds, full 187K inventory)
+# Option A: Delta Lake (FAST - ~50 seconds, full 200K inventory)
 cd api && USE_DELTALAKE=true python -m uvicorn main:app --port 8000
 
 # Option B: GraphQL (SLOW - 20-25 min, 100K limit)
@@ -16,6 +19,8 @@ cd mobile-app && npm run dev -- --port 5175
 ```
 
 **Open http://localhost:5175**
+
+**Troubleshooting**: If you get SSL certificate errors with Delta Lake mode, see Issue #27 (Zscaler SSL fix).
 
 **Routes:**
 - `/` or `/sales/*` - Sales Platform (main entry point)
@@ -39,12 +44,11 @@ Reads Delta tables directly from Fabric Lakehouse using `deltalake` library:
 ```
 Server Startup (~52 seconds)
   └─ build_cache()
-       ├─ dim_product_model (29,437)      → products cache (63 MB)
-       ├─ dim_product (153,913)           → floorplans cache (63 MB)
+       ├─ dim_product (161,032)           → products cache (unified: rv_type, manufacturer, model, floorplan)
        ├─ dim_dealership (12,368)         → dealers cache (38 MB)
        ├─ dim_date (8,766)                → dates cache (6 MB)
-       ├─ fact_inventory_current (187,600) → inventory + pandas JOINs (263 MB)
-       ├─ fact_inventory_sales (562,754)   → sales data with days_to_sell (695 MB)
+       ├─ fact_inventory_current (187,400) → inventory + pandas JOINs (263 MB)
+       ├─ fact_inventory_sales (562,931)   → sales data with days_to_sell (695 MB)
        ├─ Pre-compute aggregations (~2 sec) → _aggregations_cache (instant unfiltered responses)
        └─ Total memory: ~1.1 GB
 ```
@@ -107,6 +111,18 @@ All requests are instant (in-memory):
 | `mobile-app/src/hooks/useSalesData.ts` | Sales Platform data hooks - builds comma-separated filter params |
 | `mobile-app/src/components/sales/FilterPanel.tsx` | Multi-select searchable dropdowns for dealer/manufacturer/model |
 | `mobile-app/src/components/sales/` | Sales components (Sidebar, Header, etc.) |
+
+### Rep Intel Platform (Action-Oriented)
+| File | Purpose |
+|------|---------|
+| `mobile-app/src/pages/RepIntelPlatform/index.tsx` | Rep Intel shell with sidebar, header, mobile nav |
+| `mobile-app/src/pages/RepIntelPlatform/TerritoryCommand.tsx` | Territory command center with KPIs and dealer priorities |
+| `mobile-app/src/pages/RepIntelPlatform/DealerIntel.tsx` | Deep dive dealer analysis with Thor vs competitor breakdown |
+| `mobile-app/src/pages/RepIntelPlatform/PricingIntel.tsx` | Pricing intelligence (MAP violations, over/underpriced units) |
+| `mobile-app/src/pages/RepIntelPlatform/AgingAnalysis.tsx` | Aging inventory analysis by bracket and dealer |
+| `mobile-app/src/context/RepIntelContext.tsx` | Rep Intel state (theme, view, filters, selectedDealer) - SEPARATE from SalesContext |
+
+**IMPORTANT**: RepIntelPlatform uses `RepIntelContext`, NOT `SalesContext`. Components from `/components/sales/` that use `useSalesContext()` will fail inside RepIntelPlatform. Each RepIntel page has LOCAL versions of shared components (StatCard, MiniChart, etc.) that accept `isDark` as a prop instead of using context.
 
 ### Analytics Dashboard (Legacy)
 | File | Purpose |
@@ -441,10 +457,11 @@ GraphQL URL:    https://{workspace_id}.z9c.graphql.fabric.microsoft.com/v1/works
 **Tables** (Lakehouse → GraphQL query names):
 | Lakehouse Table | GraphQL Query | Key Field | Fields |
 |-----------------|---------------|-----------|--------|
-| `dim_product_model` | `dim_product_models` | `dim_product_model_skey` | rv_type, manufacturer, model |
-| `dim_product` | `dim_products` | `dim_product_skey` | floorplan |
+| `dim_product` | `dim_products` | `dim_product_skey` | rv_type, manufacturer, model, floorplan, brand, model_year, parent_company, operating_company |
 | `dim_dealership` | `dim_dealerships` | `dim_dealership_skey` | dealer_group, state, dealership, region, city, county |
-| `fact_inventory_current` | `fact_inventory_currents` | - | stock_number, price, condition, days_on_lot, dim_product_model_skey, dim_product_skey, dim_dealership_skey |
+| `fact_inventory_current` | `fact_inventory_currents` | - | stock_number, price, condition, days_on_lot, dim_product_skey, dim_dealership_skey |
+
+**Note:** As of January 2025, `dim_product` is a unified table containing all product fields (previously split between `dim_product_model` and `dim_product`). The `dim_product_model` table still exists but is no longer referenced by fact tables.
 
 ---
 
@@ -533,13 +550,13 @@ interface EChartsTooltipParams {
 }
 ```
 
-### 15. Schema Change: dim_product Split into Two Tables (January 2025)
-**Problem**: Original `dim_product` table was split into `dim_product_model` (rv_type, manufacturer, model) and `dim_product` (floorplan). Old code using `dim_product_skey` for product lookups failed.
+### 15. Schema Change: dim_product Now Unified (January 2025)
+**Problem**: Previously `dim_product` was split into two tables (`dim_product_model` for rv_type/manufacturer/model and `dim_product` for floorplan). Now unified back into single `dim_product` table.
 **Solution**:
-- Use `dim_product_model_skey` for rv_type/manufacturer/model lookups
-- Use `dim_product_skey` for floorplan lookups
-- Inventory table (`fact_inventory_current`) has BOTH foreign keys
-- Load two separate caches: `_products_cache` and `_floorplan_cache`
+- `dim_product` (161K rows) now contains ALL product fields: rv_type, manufacturer, model, floorplan, brand, model_year, parent_company, operating_company
+- `fact_inventory_current` now only has `dim_product_skey` (no more `dim_product_model_skey`)
+- `dim_product_model` table still exists (29K rows) but is NOT referenced by fact tables
+- Use single `products` cache for all product lookups via `dim_product_skey`
 
 ### 16. GraphQL Table Naming Convention
 **Problem**: Lakehouse tables are singular (`dim_product`), but GraphQL queries are plural (`dim_products`). Easy to get confused.
@@ -698,6 +715,66 @@ class DeltaLakeClient:
         """Fast aggregation using to_dict('records') instead of iterrows()."""
 ```
 
+### 26. RepIntelPlatform Context Mismatch (January 2025)
+**Problem**: RepIntelPlatform pages crashed with "useSalesContext must be used within a SalesProvider" error. Components imported from `/components/sales/` (StatCard, MiniChart, LoadingState, ThemeToggle) internally call `useSalesContext()`, but RepIntelPlatform uses `RepIntelProvider`/`useRepIntelContext`.
+
+**Solution**: Create LOCAL versions of shared components in each RepIntel page that accept `isDark` as a prop instead of using context:
+```typescript
+// Bad - imports component that uses useSalesContext()
+import { StatCard } from '../../components/sales/StatCard'
+
+// Good - local component that accepts isDark prop
+function StatCard({ label, value, isDark }: { label: string; value: number; isDark: boolean }) {
+  return (
+    <div className={isDark ? 'bg-[#232322]' : 'bg-white'}>
+      {/* ... */}
+    </div>
+  )
+}
+```
+
+**Affected files** (each has local component copies):
+- `RepIntelPlatform/index.tsx` - RepIntelThemeToggle
+- `RepIntelPlatform/TerritoryCommand.tsx` - StatCard, StatCardSkeleton, DealerCardSkeleton
+- `RepIntelPlatform/DealerIntel.tsx` - StatCard, StatCardSkeleton, MiniBarChart, MiniDonutChart, ProgressBar
+- `RepIntelPlatform/PricingIntel.tsx` - StatCard, StatCardSkeleton
+- `RepIntelPlatform/AgingAnalysis.tsx` - StatCard, StatCardSkeleton
+
+**Key insight**: When platforms use different React Contexts, shared components must either:
+1. Accept theme/state as props (preferred for simple components)
+2. Use a shared base context that both platforms provide
+3. Be duplicated locally in each platform
+
+### 27. Zscaler SSL Certificate Error with Delta Lake (January 2025)
+**Problem**: Delta Lake mode fails to start with "invalid peer certificate - UnknownIssuer" error when Zscaler (corporate security proxy) is active. The `deltalake` library uses a Rust-based HTTP client that doesn't trust Zscaler's intercepted SSL certificates.
+
+**Error message**:
+```
+OSError: Kernel error -> Generic MicrosoftAzure error
+  → error sending request
+    → client error (Connect)
+      → invalid peer certificate
+        → UnknownIssuer
+```
+
+**Solution**: Add `allow_invalid_certificates` to the storage options in both Delta Lake files:
+```python
+# In parquet_test/deltalake_cache.py and parquet_test/gold_table_reader.py
+def get_storage_options() -> dict:
+    """Get storage options for deltalake."""
+    return {
+        "bearer_token": get_token(),
+        "use_fabric_endpoint": "true",
+        "allow_invalid_certificates": "true",  # Bypass Zscaler SSL interception
+    }
+```
+
+**Affected files**:
+- `parquet_test/deltalake_cache.py` - Main cache builder
+- `parquet_test/gold_table_reader.py` - Standalone table reader
+
+**Note**: This is a security workaround for corporate networks with SSL inspection. The `az login` authentication still provides secure access to Azure resources.
+
 ---
 
 ## Code Quality
@@ -736,12 +813,11 @@ cd mobile-app && npx tsc --noEmit
 - `_aggregate_by_fast()` - optimized aggregation using `to_dict('records')`
 - `_build_aggregation_response()` - returns cached results when no filters applied
 
-**GraphQL Mode** (`api/main.py`):
-- `load_cache()` - dimension table loading (products, floorplans, dealers)
-  - `_products_cache` keyed by `dim_product_model_skey` (rv_type, manufacturer, model)
-  - `_floorplan_cache` keyed by `dim_product_skey` (floorplan)
+**GraphQL Mode** (`api/main.py`) - Legacy, uses split tables:
+- `load_cache()` - dimension table loading (products, dealers)
+  - `_products_cache` keyed by `dim_product_skey` (rv_type, manufacturer, model, floorplan)
   - `_dealers_cache` keyed by `dim_dealership_skey` (dealer_group, state, region, city, county)
-- `load_inventory_cache()` - inventory + manual joins with all three dimension caches
+- `load_inventory_cache()` - inventory + manual joins with dimension caches
 - `build_aggregations_cache()` - groupBy aggregations (uses on-demand dimension fetching)
 - `build_filtered_aggregations_cache()` - pre-computed filters (condition + RV types)
 - `fetch_dimension_data_for_skeys()` - batch fetch dimension data for specific skeys
@@ -750,7 +826,7 @@ cd mobile-app && npx tsc --noEmit
 
 **Cache Building** (`parquet_test/deltalake_cache.py`):
 - `build_cache()` - builds complete cache with pandas JOINs
-- Loads dimension tables: dim_product_model, dim_product, dim_dealership, dim_date
+- Loads dimension tables: dim_product (unified), dim_dealership, dim_date
 - Loads fact tables: fact_inventory_current, fact_inventory_sales
 - Performs pandas merge operations for denormalized views
 
@@ -775,6 +851,13 @@ cd mobile-app && npx tsc --noEmit
 - Components: `mobile-app/src/components/sales/`
 - Context: `mobile-app/src/context/SalesContext.tsx`
 - Data hooks: `mobile-app/src/hooks/useSalesData.ts`
+
+**Rep Intel Platform:**
+- Platform shell: `mobile-app/src/pages/RepIntelPlatform/index.tsx`
+- Pages: `mobile-app/src/pages/RepIntelPlatform/*.tsx`
+- Context: `mobile-app/src/context/RepIntelContext.tsx` (NOT SalesContext!)
+- Data hooks: `mobile-app/src/hooks/useSalesData.ts` (shared)
+- NOTE: Has local copies of StatCard, MiniChart components - do NOT import from `/components/sales/`
 
 **Analytics Dashboard (legacy):**
 - Dashboard: `mobile-app/src/pages/Dashboard.tsx`
@@ -860,13 +943,13 @@ python gold_table_reader.py inventory   # Get 187K rows with joins
 from gold_table_reader import read_table, get_inventory_with_details
 
 # Read any gold table
-df = read_table('gold', 'fact_inventory_current')  # 187,241 rows
-df = read_table('gold', 'dim_product_model')       # rv_type, manufacturer
+df = read_table('gold', 'fact_inventory_current')  # 187,400 rows
+df = read_table('gold', 'dim_product')             # rv_type, manufacturer, model, floorplan
 df = read_table('gold', 'dim_dealership')          # dealer_group, state
 
 # Get inventory with all joins
 df = get_inventory_with_details()
-# Columns: stock_number, price, condition, rv_type, manufacturer,
+# Columns: stock_number, price, condition, rv_type, manufacturer, model, floorplan,
 #          dealer_group, state, region, city, county, days_on_lot
 ```
 
@@ -880,9 +963,8 @@ abfss://{WORKSPACE_ID}@onelake.dfs.fabric.microsoft.com/{LAKEHOUSE_ID}/Tables/go
 
 - `fact_inventory_current` (187K rows) - Current inventory
 - `fact_inventory` (37 cols) - Full history
-- `fact_inventory_sales` - Sold units
-- `dim_product_model` - rv_type, manufacturer, model
-- `dim_product` - floorplan
+- `fact_inventory_sales` (562K rows) - Sold units with days_to_sell
+- `dim_product` (161K rows) - Unified: rv_type, manufacturer, model, floorplan, brand, model_year
 - `dim_dealership` - dealer_group, state, region, city, county
 - `dim_date` - Calendar with fiscal periods
 - `fact_statistical_survey_registration` - 42 cols registration data

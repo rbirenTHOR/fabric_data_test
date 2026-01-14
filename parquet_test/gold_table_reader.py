@@ -63,6 +63,7 @@ def get_storage_options() -> dict:
     return {
         "bearer_token": get_token(),
         "use_fabric_endpoint": "true",
+        "allow_invalid_certificates": "true",  # Bypass Zscaler SSL interception
     }
 
 
@@ -191,18 +192,18 @@ def get_inventory_with_details() -> pd.DataFrame:
     """
     # Read all tables
     inventory = get_inventory()
-    products = get_product_models()
+    products = get_products()  # Unified dim_product table has all product fields
     dealers = get_dealers()
 
     if inventory is None or products is None or dealers is None:
         print("Failed to read one or more tables")
         return None
 
-    # Join product info
-    if 'dim_product_model_skey' in inventory.columns and 'dim_product_model_skey' in products.columns:
+    # Join product info (unified dim_product has rv_type, manufacturer, model, floorplan)
+    if 'dim_product_skey' in inventory.columns and 'dim_product_skey' in products.columns:
         inventory = inventory.merge(
-            products[['dim_product_model_skey', 'rv_type', 'manufacturer', 'model']],
-            on='dim_product_model_skey',
+            products[['dim_product_skey', 'rv_type', 'manufacturer', 'model', 'floorplan', 'brand', 'model_year']],
+            on='dim_product_skey',
             how='left'
         )
 
@@ -293,7 +294,7 @@ Usage:
 Examples:
     python gold_table_reader.py fact_inventory_current 10
     python gold_table_reader.py dim_dealership 50
-    python gold_table_reader.py dim_product_model
+    python gold_table_reader.py dim_product
 
 Available tables:
 """)
